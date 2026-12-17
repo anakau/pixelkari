@@ -840,6 +840,13 @@
     .finish-chip:hover { background: var(--pink-deep); color: var(--pink); }
     .finish-chip:disabled { opacity: 0.6; cursor: default; }
     .finish-exports { display: flex; flex-direction: column; gap: 8px; }
+    /* embroidery: hoop chips (selected = pink, lime in light mode) + stitch preview */
+    .emb-hoops { gap: 5px; }
+    .emb-hoops .finish-chip { padding: 0 7px; }
+    .emb-hoops .finish-chip.on { background: var(--pink-deep); color: var(--pink); }
+    body.light .emb-hoops .finish-chip.on { background: #D5FEAF; color: #1C1C1A; }
+    .emb-preview { display: block; width: calc(100% - 20px); margin: 2px 10px 4px; border-radius: 8px; }
+    body.light .emb-preview { box-shadow: 0 0 0 1px #E2E2E2; }
     .finish-exports .finish-print-head { margin-top: 8px; }
     .finish-drop > summary { list-style: none; cursor: pointer; }
     .finish-drop > summary::-webkit-details-marker { display: none; }
@@ -4077,6 +4084,7 @@ function _currentDigitalFormatId() {
 function buildFinishMenu() {
   const menu = document.getElementById('finish-menu');
   const sizeId = _currentRisoSizeId();
+  const emb = _embForMenu(); // embroidery plan for the current hoop, if anything is stitchable
   const row = (label, dims, attrs, enabled) =>
     `<button type="button" class="finish-row" ${attrs} ${enabled ? '' : 'disabled'}>
        <span class="finish-row-name">${label}</span><span class="finish-row-dims">${dims}</span><span class="finish-row-dl"><svg class="ico-arr" viewBox="0 0 12 12" aria-hidden="true"><path d="M6 1.5v9M2.5 7L6 10.5 9.5 7"/></svg></span>
@@ -4132,7 +4140,30 @@ function buildFinishMenu() {
       ${drop('sep', 'Colour separations', inks.length, 'riso-download-btn', 'downloadRisoPack()', inkList)}
       ${drop('layer', 'By layer', plateLayers.length, 'riso-layer-download-btn', 'downloadRisoPack(true)', layerList)}
     </div>
-    ${sizeId ? '' : '<span class="saved-note">Switch to an A5 / A4 / A3 canvas for print and riso files.</span>'}`;
+    ${sizeId ? '' : '<span class="saved-note">Switch to an A5 / A4 / A3 canvas for print and riso files.</span>'}
+    <div class="saved-menu-head finish-print-head">Embroidery</div>
+    <div class="finish-list">
+      <div class="finish-wp emb-hoops">
+        <span class="finish-row-name">Hoop <span class="finish-row-dims">cm</span></span>
+        ${EMB_HOOPS.map(h => `<button type="button" class="finish-chip${EMB.hoop === h.join('x') ? ' on' : ''}" onclick="setEmbHoop('${h.join('x')}')" title="${h.join(' × ')} mm hoop">${h.map(v => v / 10).join('×')}</button>`).join('')}
+      </div>
+      ${emb ? '<canvas class="emb-preview" id="emb-preview"></canvas>' : ''}
+      <div class="finish-wp${emb ? '' : ' off'}">
+        <span class="finish-row-name">DST</span><span class="finish-row-dims">${emb ? `${Math.round(emb.plan.W)} × ${Math.round(emb.plan.H)} mm · ${emb.dst.stitches.toLocaleString()} st` : 'machine file'}</span>
+        <button type="button" class="finish-chip" onclick="downloadDST()" title="Tajima DST for the embroidery machine">DST ${DL}</button>
+      </div>
+      <div class="finish-wp${emb ? '' : ' off'}">
+        <span class="finish-row-name">Thread chart</span><span class="finish-row-dims">${emb ? `${emb.plan.blocks.length} thread${emb.plan.blocks.length === 1 ? '' : 's'}` : ''}</span>
+        <button type="button" class="finish-chip" onclick="downloadEmbChart()" title="Stitch preview and thread order, as PNG">PNG ${DL}</button>
+      </div>
+    </div>
+    <span class="saved-note">Weave is filled in phulkari darn, stitches become running stitch or zigzag. A DST holds no colours, so thread up by the chart.${emb && emb.plan.cell < 3 ? ` Each cell is only ${emb.plan.cell.toFixed(1)} mm here, small enough that thread may lose the pattern: try a bigger hoop.` : ''}${flatDesign().texts.some(t => !t.logo && t.text) ? ' Text isn\'t stitched yet.' : ''}</span>`;
+  if (emb) {
+    const cv = document.getElementById('emb-preview'), dpr = window.devicePixelRatio || 1;
+    const w = cv.clientWidth || 260, h = Math.round(Math.min(220, Math.max(120, w * emb.plan.H / emb.plan.W)));
+    cv.style.height = h + 'px'; cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    const g = cv.getContext('2d'); g.scale(dpr, dpr); drawEmbPreview(g, emb.plan, w, h);
+  }
 }
 // The plain animated GIF: the artwork's proportions, longest side up to
 // MOTION_GIF_MAX, each cell a whole number of pixels (as downloadMotionGif draws it).
@@ -4252,6 +4283,342 @@ function downloadWallpaper(presetId) {
   a.href = exp.toDataURL('image/png');
   a.click();
   sfxSuccess();
+}
+
+// ═══════════════════════════════════════════════════
+// EMBROIDERY — DST export (Tajima)
+// ═══════════════════════════════════════════════════
+// The design turned into needle moves for an embroidery machine. Weave
+// triangles are filled in phulkari darn: long horizontal floats along the
+// weave, rows packed tight, their joins laid like brickwork (the way
+// phulkari is darned along the counted threads). Stitch-tool lines become
+// running stitch (bean stitch when thick, longer stitches when dashed) or a
+// real zigzag. Cloth is the fabric, so nothing of it is stitched; text isn't
+// stitched yet. The design is scaled to fit the chosen hoop.
+const EMB_HOOPS = [[100, 100], [130, 180], [200, 200], [200, 300]];
+const EMB = {
+  hoop: (() => { try { const v = localStorage.getItem('pkHoop'); return EMB_HOOPS.some(h => h.join('x') === v) ? v : '130x180'; } catch (e) { return '130x180'; } })(),
+  ROW: 0.45,      // mm between darn rows
+  FLOAT: 6,       // longest darn float, mm (longer snags on a machine)
+  RUN: 2.5,       // running-stitch length, mm
+  RUN_DASH: 4,    // a dashed line: longer, hand-looking running stitches
+  MARGIN: 3,      // mm kept clear inside the hoop
+  PULL: 0.15,     // mm each darn row reaches past its edge so colours meet without gaps
+  CONNECT: 2.5,   // mm: closer than this the needle stitches across, further it jumps
+};
+// The menu's plan, cached: it only changes with the hoop or the design.
+let _embCache = { key: null, val: null };
+function _embForMenu() {
+  const key = EMB.hoop + '|' + JSON.stringify(S.layers.map(L => [L.visible, L.cloth, L.cut, L.cells, L.lines]));
+  if (_embCache.key !== key) {
+    let val = null;
+    try { const plan = embPlan(); if (plan) val = { plan, dst: embDST(plan) }; } catch (e) { console.error(e); }
+    _embCache = { key, val };
+  }
+  return _embCache.val;
+}
+function setEmbHoop(v) {
+  EMB.hoop = v;
+  try { localStorage.setItem('pkHoop', v); } catch (e) {}
+  buildFinishMenu();
+}
+
+// Visible layers as thread only: a cloth layer is fabric, so it hides the
+// thread below it (except where cut) but adds no thread of its own.
+function _embDesign() {
+  let cells = {}, lines = [];
+  for (const L of S.layers) {
+    if (!L.visible) continue;
+    if (L.cloth) {
+      const cut = L.cut || {}, kept = {};
+      for (const k in cells) if (cut[k]) kept[k] = cells[k];
+      cells = kept; lines = [];
+    }
+    Object.assign(cells, L.cells);
+    lines.push(...L.lines.filter(l => l.points && l.points.length >= 2));
+  }
+  return { cells, lines };
+}
+
+// Stitch plan in mm (y down): blocks of one thread colour, each a list of
+// runs (a run = points stitched in one go; between runs the needle jumps).
+function embPlan() {
+  const { cells, lines } = _embDesign();
+  const keys = Object.keys(cells);
+  if (!keys.length && !lines.length) return null;
+  // what gets stitched, in cell units
+  let c0 = Infinity, r0 = Infinity, c1 = -Infinity, r1 = -Infinity;
+  for (const k of keys) { const [c, r] = k.split(','); c0 = Math.min(c0, +c); r0 = Math.min(r0, +r); c1 = Math.max(c1, +c + 1); r1 = Math.max(r1, +r + 1); }
+  for (const l of lines) for (const p of l.points) { c0 = Math.min(c0, p.col - 0.5); r0 = Math.min(r0, p.row - 0.5); c1 = Math.max(c1, p.col + 0.5); r1 = Math.max(r1, p.row + 0.5); }
+  const bw = c1 - c0, bh = r1 - r0;
+  // hoop turned to suit the design, then the design scaled to fit inside
+  let [hw, hh] = EMB.hoop.split('x').map(Number);
+  if ((bw > bh) !== (hw > hh) && hw !== hh) [hw, hh] = [hh, hw];
+  const cell = Math.min((hw - EMB.MARGIN * 2) / bw, (hh - EMB.MARGIN * 2) / bh);
+  const W = bw * cell, H = bh * cell;
+  const X = col => (col - c0) * cell - W / 2, Y = row => (row - r0) * cell - H / 2; // centred on the hoop
+
+  const blocks = [];
+  // ── weave: phulkari darn, one block per colour ──
+  const byColor = new Map();
+  for (const k of keys) { const col = cells[k]; if (!byColor.has(col)) byColor.set(col, []); byColor.get(col).push(k); }
+  for (const [color, ks] of byColor) {
+    const runs = _embDarn(ks, cell, X, Y);
+    if (runs.length) blocks.push({ color, kind: 'weave', runs });
+  }
+  // ── stitches on top, in the order they were drawn ──
+  for (const l of [...lines].sort((a, b) => (a.seq || 0) - (b.seq || 0))) {
+    const run = _embLine(l, cell, X, Y);
+    if (run.length < 2) continue;
+    const last = blocks[blocks.length - 1];
+    if (last && last.color === l.color && last.kind === 'stitch') last.runs.push(run);
+    else blocks.push({ color: l.color, kind: 'stitch', runs: [run] });
+  }
+  return { blocks, W, H, cell, hoop: [hw, hh] };
+}
+
+// Phulkari darn for one colour's triangles: horizontal scan rows, each row's
+// covered spans merged, stitched back and forth (boustrophedon) as long as
+// the next row's span sits close by.
+function _embDarn(keys, cell, X, Y) {
+  // each triangle's horizontal extent at height yy (mm), or null
+  const tris = keys.map(k => {
+    const [c, r, t] = k.split(','); const x = X(+c), y = Y(+r);
+    return { x, y, t };
+  });
+  const h = cell / 2;
+  const spanAt = (T, yy) => {
+    const { x, y, t } = T, my = y + h;
+    if (t === 't') { if (yy < y || yy > my) return null; const d = yy - y; return [x + d, x + cell - d]; }
+    if (t === 'b') { if (yy < my || yy > y + cell) return null; const d = y + cell - yy; return [x + d, x + cell - d]; }
+    if (yy < y || yy > y + cell) return null;
+    const d = h - Math.abs(yy - my);
+    return t === 'l' ? [x, x + d] : [x + cell - d, x + cell];
+  };
+  // rows, by row band so we only test the triangles that can touch it
+  const bands = new Map();
+  for (const T of tris) { const b = Math.round(T.y * 1000); if (!bands.has(b)) bands.set(b, []); bands.get(b).push(T); }
+  const ys = [...new Set(tris.map(T => T.y))].sort((a, b) => a - b);
+  const yTop = ys[0], yBot = ys[ys.length - 1] + cell;
+  const segs = []; // {y, a, b, row}
+  let row = 0;
+  for (let yy = yTop + EMB.ROW / 2; yy < yBot; yy += EMB.ROW, row++) {
+    const bandY = ys.filter(v => yy >= v - 1e-9 && yy <= v + cell + 1e-9);
+    const spans = [];
+    for (const by of bandY) for (const T of bands.get(Math.round(by * 1000))) { const s = spanAt(T, yy); if (s && s[1] - s[0] > 1e-6) spans.push(s); }
+    spans.sort((p, q) => p[0] - q[0]);
+    const merged = [];
+    for (const s of spans) {
+      const m = merged[merged.length - 1];
+      if (m && s[0] <= m[1] + 1e-6) m[1] = Math.max(m[1], s[1]); else merged.push([s[0], s[1]]);
+    }
+    for (const [a, b] of merged) if (b - a >= 0.5) segs.push({ y: yy, a: a - EMB.PULL, b: b + EMB.PULL, row });
+  }
+  // walk: start at the top-left unused span; carry on to an overlapping span
+  // on the next row, entering from the nearer end; otherwise jump.
+  const byRow = new Map();
+  for (const s of segs) { if (!byRow.has(s.row)) byRow.set(s.row, []); byRow.get(s.row).push(s); }
+  const runs = [];
+  let run = null, at = null;
+  const left = new Set(segs);
+  const nearestUnused = () => {
+    let best = null, bd = Infinity;
+    for (const s of left) {
+      const d = at ? Math.min(Math.hypot(s.a - at[0], s.y - at[1]), Math.hypot(s.b - at[0], s.y - at[1])) : s.row * 1e6 + s.a;
+      if (d < bd) { bd = d; best = s; }
+    }
+    return best;
+  };
+  while (left.size) {
+    let s = null;
+    if (at && run) {
+      const next = (byRow.get(run.row + 1) || []).filter(q => left.has(q) && q.a <= at[0] + EMB.CONNECT && q.b >= at[0] - EMB.CONNECT);
+      if (next.length) s = next.reduce((p, q) => Math.min(Math.abs(p.a - at[0]), Math.abs(p.b - at[0])) <= Math.min(Math.abs(q.a - at[0]), Math.abs(q.b - at[0])) ? p : q);
+    }
+    let fresh = false;
+    if (!s) { s = nearestUnused(); fresh = true; }
+    left.delete(s);
+    const fromLeft = !at || Math.abs(s.a - at[0]) <= Math.abs(s.b - at[0]);
+    const pts = _embDarnRow(s, fromLeft);
+    // the next row of the same shape carries straight on (where an edge steps
+    // out a whole cell the link runs along the row, so the fill covers it);
+    // a fresh start nearby is stitched across, anything further is a jump
+    const gap = at ? Math.hypot(pts[0][0] - at[0], pts[0][1] - at[1]) : Infinity;
+    if (!run || (fresh && gap > EMB.CONNECT)) {
+      run = { pts: [], row: s.row }; runs.push(run);
+    } else if (gap > EMB.FLOAT) {
+      run.pts.push(..._embSplit([at, pts[0]], EMB.FLOAT).slice(1, -1));
+    }
+    run.pts.push(...pts); run.row = s.row;
+    at = pts[pts.length - 1];
+  }
+  return runs.map(r => r.pts);
+}
+// One darn row's needle points: floats up to EMB.FLOAT long, their joins on
+// a brick grid shifted a third each row so no seam lines up.
+function _embDarnRow(s, fromLeft) {
+  const F = EMB.FLOAT, off = (s.row % 3) * F / 3;
+  const xs = [s.a];
+  for (let x = Math.ceil((s.a - off) / F) * F + off; x < s.b; x += F) if (x - s.a > 0.6 && s.b - x > 0.6) xs.push(x);
+  xs.push(s.b);
+  if (!fromLeft) xs.reverse();
+  return xs.map(x => [x, s.y]);
+}
+
+// A stitch-tool line as needle points.
+function _embLine(l, cell, X, Y) {
+  const path = [];
+  const rec = { beginPath() {}, moveTo(x, y) { path.push([x, y]); }, lineTo(x, y) { path.push([x, y]); } };
+  traceStitch(rec, l, cell, X(0), Y(0), 0, 0);
+  if (l.zigzag) return _embSplit(path, 5); // the zig corners are the needle points
+  const run = _embSplit(path, l.dashed ? EMB.RUN_DASH : EMB.RUN, true);
+  if ((l.size || 1) < 2 || l.dashed) return run;
+  // thick line: bean stitch — every stitch sewn forward, back, forward
+  const out = [run[0]];
+  for (let i = 1; i < run.length; i++) out.push(run[i], run[i - 1], run[i]);
+  return out;
+}
+// Points along a polyline: every corner kept, long sides split into even
+// stitches no longer than len (even = always split to ~len).
+function _embSplit(P, len, even = false) {
+  const out = [P[0]];
+  for (let i = 1; i < P.length; i++) {
+    const [ax, ay] = P[i - 1], [bx, by] = P[i], d = Math.hypot(bx - ax, by - ay);
+    if (d < 0.05) continue;
+    const n = Math.max(1, even ? Math.round(d / len) : Math.ceil(d / len));
+    for (let k = 1; k <= n; k++) out.push([ax + (bx - ax) * k / n, ay + (by - ay) * k / n]);
+  }
+  return out;
+}
+
+// The plan as Tajima DST bytes. Units 0.1 mm, y up, one record = 3 bytes,
+// a move of at most ±121 per record. Each run starts and ends with a few
+// tiny lock stitches so the thread can't pull out after a jump or trim.
+function embDST(plan, name = 'pixelkari') {
+  const recs = [];
+  let cx = 0, cy = 0, stitches = 0, colours = 0;
+  let minX = 0, maxX = 0, minY = 0, maxY = 0;
+  const enc = (dx, dy, flag) => {
+    let x = dx, y = dy, b0 = 0, b1 = 0, b2 = 0;
+    if (x > 40) { b2 |= 0x04; x -= 81; } if (x < -40) { b2 |= 0x08; x += 81; }
+    if (x > 13) { b1 |= 0x04; x -= 27; } if (x < -13) { b1 |= 0x08; x += 27; }
+    if (x > 4) { b0 |= 0x04; x -= 9; }   if (x < -4) { b0 |= 0x08; x += 9; }
+    if (x > 1) { b1 |= 0x01; x -= 3; }   if (x < -1) { b1 |= 0x02; x += 3; }
+    if (x > 0) { b0 |= 0x01; x -= 1; }   if (x < 0) { b0 |= 0x02; x += 1; }
+    if (y > 40) { b2 |= 0x20; y -= 81; } if (y < -40) { b2 |= 0x10; y += 81; }
+    if (y > 13) { b1 |= 0x20; y -= 27; } if (y < -13) { b1 |= 0x10; y += 27; }
+    if (y > 4) { b0 |= 0x20; y -= 9; }   if (y < -4) { b0 |= 0x10; y += 9; }
+    if (y > 1) { b1 |= 0x80; y -= 3; }   if (y < -1) { b1 |= 0x40; y += 3; }
+    if (y > 0) { b0 |= 0x80; y -= 1; }   if (y < 0) { b0 |= 0x40; y += 1; }
+    b2 |= 0x03 | (flag === 'jump' ? 0x80 : flag === 'stop' ? 0xC0 : 0);
+    recs.push(b0, b1, b2);
+  };
+  // move to an absolute point (mm, y down), split into legal records
+  const go = (pxmm, pymm, flag) => {
+    const tx = Math.round(pxmm * 10), ty = Math.round(-pymm * 10);
+    let dx = tx - cx, dy = ty - cy;
+    const n = Math.max(1, Math.ceil(Math.max(Math.abs(dx), Math.abs(dy)) / 121));
+    for (let i = 1; i <= n; i++) {
+      const sx = Math.round(dx * i / n) - Math.round(dx * (i - 1) / n), sy = Math.round(dy * i / n) - Math.round(dy * (i - 1) / n);
+      // a long stitch would be illegal: walk it as jumps, then stitch the last bit
+      enc(sx, sy, flag === 'stitch' && i < n ? 'jump' : flag);
+      if (flag === 'stitch' && i === n) stitches++;
+    }
+    cx = tx; cy = ty;
+    minX = Math.min(minX, cx); maxX = Math.max(maxX, cx); minY = Math.min(minY, cy); maxY = Math.max(maxY, cy);
+  };
+  const lock = (p, q) => { // three tiny stitches toward q and back
+    const d = Math.hypot(q[0] - p[0], q[1] - p[1]) || 1, ux = (q[0] - p[0]) / d * 0.4, uy = (q[1] - p[1]) / d * 0.4;
+    go(p[0] + ux, p[1] + uy, 'stitch'); go(p[0], p[1], 'stitch'); go(p[0] + ux, p[1] + uy, 'stitch'); go(p[0], p[1], 'stitch');
+  };
+  plan.blocks.forEach((blk, bi) => {
+    if (bi > 0) { enc(0, 0, 'stop'); colours++; }
+    for (const pts of blk.runs) {
+      if (pts.length < 2) continue;
+      go(pts[0][0], pts[0][1], 'jump');
+      lock(pts[0], pts[1]);
+      for (let i = 1; i < pts.length; i++) go(pts[i][0], pts[i][1], 'stitch');
+      lock(pts[pts.length - 1], pts[pts.length - 2]);
+    }
+  });
+  go(0, 0, 'jump'); // back to the hoop centre
+  recs.push(0, 0, 0xF3);
+  const pad = (v, n) => String(v).padStart(n, ' ');
+  const sgn = v => (v < 0 ? '-' : '+') + pad(Math.abs(v), 5);
+  const head = `LA:${name.slice(0, 16).padEnd(16, ' ')}\r` + `ST:${pad(stitches, 7)}\r` + `CO:${pad(colours, 3)}\r` +
+    `+X:${pad(maxX, 5)}\r-X:${pad(-minX, 5)}\r+Y:${pad(maxY, 5)}\r-Y:${pad(-minY, 5)}\r` +
+    `AX:${sgn(cx)}\rAY:${sgn(cy)}\rMX:+${pad(0, 5)}\rMY:+${pad(0, 5)}\rPD:******\r`;
+  const bytes = new Uint8Array(512 + recs.length);
+  bytes.fill(0x20, 0, 512);
+  for (let i = 0; i < head.length; i++) bytes[i] = head.charCodeAt(i);
+  bytes[head.length] = 0x1A;
+  bytes.set(recs, 512);
+  return { bytes, stitches, colours: colours + 1 };
+}
+
+// Stitches per block, as the machine will count them (for the chart/menu).
+function _embCounts(plan) {
+  return plan.blocks.map(b => b.runs.reduce((n, r) => n + r.length - 1 + 8, 0));
+}
+
+// The stitches drawn as thread on the cloth colour, fitted into w × h.
+function drawEmbPreview(g, plan, w, h, pad = 8) {
+  g.fillStyle = S.base; g.fillRect(0, 0, w, h);
+  const s = Math.min((w - pad * 2) / plan.W, (h - pad * 2) / plan.H);
+  const ox = w / 2, oy = h / 2;
+  g.lineCap = 'round'; g.lineJoin = 'round';
+  g.lineWidth = Math.max(0.6, Math.min(EMB.ROW * s * 1.15, 3));
+  for (const b of plan.blocks) {
+    g.strokeStyle = b.color;
+    for (const pts of b.runs) {
+      g.beginPath(); g.moveTo(ox + pts[0][0] * s, oy + pts[0][1] * s);
+      for (let i = 1; i < pts.length; i++) g.lineTo(ox + pts[i][0] * s, oy + pts[i][1] * s);
+      g.stroke();
+    }
+  }
+}
+
+function _embDownload(blob, name) {
+  const a = document.createElement('a');
+  a.download = name; a.href = URL.createObjectURL(blob); a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+function downloadDST() {
+  const plan = embPlan();
+  if (!plan) { showHint('Weave or stitch something before exporting embroidery'); return; }
+  const { bytes } = embDST(plan);
+  _embDownload(new Blob([bytes], { type: 'application/octet-stream' }), 'pixelkari.dst');
+  sfxSuccess();
+}
+// Thread chart: the stitch preview plus the thread order (a DST holds no
+// colours — this is what the machine operator threads up by).
+function downloadEmbChart() {
+  const plan = embPlan();
+  if (!plan) { showHint('Weave or stitch something before exporting embroidery'); return; }
+  const counts = _embCounts(plan), total = counts.reduce((a, b) => a + b, 0);
+  const W = 1200, rowH = 44, listH = 120 + plan.blocks.length * rowH;
+  const prevH = Math.round(Math.min(900, Math.max(400, (W - 80) * plan.H / plan.W)));
+  const cv = document.createElement('canvas'); cv.width = W; cv.height = prevH + listH + 80;
+  const g = cv.getContext('2d');
+  g.fillStyle = '#fff'; g.fillRect(0, 0, cv.width, cv.height);
+  g.fillStyle = '#1C1C1A'; g.font = '28px "ABC Areal", Arial, sans-serif';
+  g.fillText('pixelkari — embroidery thread chart', 40, 56);
+  g.font = '18px "ABC Areal", Arial, sans-serif'; g.fillStyle = '#555';
+  g.fillText(`${plan.W.toFixed(0)} × ${plan.H.toFixed(0)} mm · hoop ${plan.hoop.join(' × ')} mm · ${total.toLocaleString()} stitches · ${plan.blocks.length} thread${plan.blocks.length === 1 ? '' : 's'} · phulkari darn fill`, 40, 88);
+  g.save(); g.translate(40, 110); drawEmbPreview(g, plan, W - 80, prevH, 16); g.restore();
+  let y = 110 + prevH + 50;
+  g.fillStyle = '#1C1C1A'; g.font = '20px "ABC Areal", Arial, sans-serif';
+  g.fillText('Thread order', 40, y); y += 20;
+  plan.blocks.forEach((b, i) => {
+    y += rowH;
+    g.fillStyle = '#1C1C1A'; g.font = '18px "ABC Areal", Arial, sans-serif';
+    g.fillText(String(i + 1).padStart(2, '0'), 40, y);
+    g.fillStyle = b.color; g.fillRect(90, y - 24, 60, 30);
+    g.strokeStyle = '#ccc'; g.strokeRect(90, y - 24, 60, 30);
+    g.fillStyle = '#1C1C1A';
+    g.fillText(`${b.color.toUpperCase()}   ${b.kind === 'weave' ? 'darn fill' : 'stitch line'}   ${counts[i].toLocaleString()} stitches`, 170, y);
+  });
+  cv.toBlob(blob => { _embDownload(blob, 'pixelkari-thread-chart.png'); sfxSuccess(); }, 'image/png');
 }
 
 // ═══════════════════════════════════════════════════
