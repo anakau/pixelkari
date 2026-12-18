@@ -4531,16 +4531,24 @@ function embDST(plan, name = 'pixelkari') {
     const d = Math.hypot(q[0] - p[0], q[1] - p[1]) || 1, ux = (q[0] - p[0]) / d * 0.4, uy = (q[1] - p[1]) / d * 0.4;
     go(p[0] + ux, p[1] + uy, 'stitch'); go(p[0], p[1], 'stitch'); go(p[0] + ux, p[1] + uy, 'stitch'); go(p[0], p[1], 'stitch');
   };
+  // Trim: DST has no trim code, so commercial machines (multi-needle heads
+  // with auto-trimmers) read a burst of small jumps as "cut the thread here".
+  // Three jumps that end where they started, as embroidery software writes it.
+  let sewn = false;
+  const trim = () => { if (!sewn) return; enc(2, 2, 'jump'); enc(-4, -4, 'jump'); enc(2, 2, 'jump'); sewn = false; };
   plan.blocks.forEach((blk, bi) => {
-    if (bi > 0) { enc(0, 0, 'stop'); colours++; }
+    if (bi > 0) { trim(); enc(0, 0, 'stop'); colours++; }
     for (const pts of blk.runs) {
       if (pts.length < 2) continue;
+      trim();
       go(pts[0][0], pts[0][1], 'jump');
+      sewn = true;
       lock(pts[0], pts[1]);
       for (let i = 1; i < pts.length; i++) go(pts[i][0], pts[i][1], 'stitch');
       lock(pts[pts.length - 1], pts[pts.length - 2]);
     }
   });
+  trim();
   go(0, 0, 'jump'); // back to the hoop centre
   recs.push(0, 0, 0xF3);
   const pad = (v, n) => String(v).padStart(n, ' ');
