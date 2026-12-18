@@ -4153,11 +4153,11 @@ function buildFinishMenu() {
         <button type="button" class="finish-chip" onclick="downloadDST()" title="Tajima DST for the embroidery machine">DST ${DL}</button>
       </div>
       <div class="finish-wp${emb ? '' : ' off'}">
-        <span class="finish-row-name">Thread chart</span><span class="finish-row-dims">${emb ? `${emb.plan.blocks.length} thread${emb.plan.blocks.length === 1 ? '' : 's'}` : ''}</span>
+        <span class="finish-row-name">Thread chart</span><span class="finish-row-dims">${emb ? `${emb.colours} of ${EMB.NEEDLES} needles` : ''}</span>
         <button type="button" class="finish-chip" onclick="downloadEmbChart()" title="Stitch preview and thread order, as PNG">PNG ${DL}</button>
       </div>
     </div>
-    <span class="saved-note">Weave is filled in phulkari darn, stitches become running stitch or zigzag. A DST holds no colours, so thread up by the chart.${emb && emb.plan.cell < 3 ? ` Each cell is only ${emb.plan.cell.toFixed(1)} mm here, small enough that thread may lose the pattern: try a bigger hoop.` : ''}${flatDesign().texts.some(t => !t.logo && t.text) ? ' Text isn\'t stitched yet.' : ''}</span>`;
+    <span class="saved-note">Weave is filled in phulkari darn, stitches become running stitch or zigzag. A DST holds no colours, so thread up by the chart.${emb && emb.colours > EMB.NEEDLES ? ` This design uses ${emb.colours} colours and the machine has ${EMB.NEEDLES} needles, so it will need rethreading partway: use ${EMB.NEEDLES} colours or fewer to sew it in one go.` : ''}${emb && emb.plan.cell < 3 ? ` Each cell is only ${emb.plan.cell.toFixed(1)} mm here, small enough that thread may lose the pattern: try a bigger hoop.` : ''}${flatDesign().texts.some(t => !t.logo && t.text) ? ' Text isn\'t stitched yet.' : ''}</span>`;
   if (emb) {
     const cv = document.getElementById('emb-preview'), dpr = window.devicePixelRatio || 1;
     const w = cv.clientWidth || 260, h = Math.round(Math.min(220, Math.max(120, w * emb.plan.H / emb.plan.W)));
@@ -4305,14 +4305,22 @@ const EMB = {
   MARGIN: 3,      // mm kept clear inside the hoop
   PULL: 0.15,     // mm each darn row reaches past its edge so colours meet without gaps
   CONNECT: 2.5,   // mm: closer than this the needle stitches across, further it jumps
+  NEEDLES: 6,     // her machine: HSW single head, 6 needles — one thread colour each
 };
+// Needle for each thread colour, in the order the colours are first sewn.
+// Past EMB.NEEDLES the operator has to rethread mid-design.
+function _embNeedles(plan) {
+  const m = new Map();
+  for (const b of plan.blocks) if (!m.has(b.color.toUpperCase())) m.set(b.color.toUpperCase(), m.size + 1);
+  return m;
+}
 // The menu's plan, cached: it only changes with the hoop or the design.
 let _embCache = { key: null, val: null };
 function _embForMenu() {
   const key = EMB.hoop + '|' + JSON.stringify(S.layers.map(L => [L.visible, L.cloth, L.cut, L.cells, L.lines]));
   if (_embCache.key !== key) {
     let val = null;
-    try { const plan = embPlan(); if (plan) val = { plan, dst: embDST(plan) }; } catch (e) { console.error(e); }
+    try { const plan = embPlan(); if (plan) val = { plan, dst: embDST(plan), colours: _embNeedles(plan).size }; } catch (e) { console.error(e); }
     _embCache = { key, val };
   }
   return _embCache.val;
@@ -4603,7 +4611,7 @@ function downloadDST() {
 function downloadEmbChart() {
   const plan = embPlan();
   if (!plan) { showHint('Weave or stitch something before exporting embroidery'); return; }
-  const counts = _embCounts(plan), total = counts.reduce((a, b) => a + b, 0);
+  const counts = _embCounts(plan), total = counts.reduce((a, b) => a + b, 0), needles = _embNeedles(plan);
   const W = 1200, rowH = 44, listH = 120 + plan.blocks.length * rowH;
   const prevH = Math.round(Math.min(900, Math.max(400, (W - 80) * plan.H / plan.W)));
   const cv = document.createElement('canvas'); cv.width = W; cv.height = prevH + listH + 80;
@@ -4612,7 +4620,7 @@ function downloadEmbChart() {
   g.fillStyle = '#1C1C1A'; g.font = '28px "ABC Areal", Arial, sans-serif';
   g.fillText('pixelkari — embroidery thread chart', 40, 56);
   g.font = '18px "ABC Areal", Arial, sans-serif'; g.fillStyle = '#555';
-  g.fillText(`${plan.W.toFixed(0)} × ${plan.H.toFixed(0)} mm · hoop ${plan.hoop.join(' × ')} mm · ${total.toLocaleString()} stitches · ${plan.blocks.length} thread${plan.blocks.length === 1 ? '' : 's'} · phulkari darn fill`, 40, 88);
+  g.fillText(`${plan.W.toFixed(0)} × ${plan.H.toFixed(0)} mm · hoop ${plan.hoop.join(' × ')} mm · ${total.toLocaleString()} stitches · ${needles.size} colour${needles.size === 1 ? '' : 's'} on a ${EMB.NEEDLES}-needle machine · phulkari darn fill`, 40, 88);
   g.save(); g.translate(40, 110); drawEmbPreview(g, plan, W - 80, prevH, 16); g.restore();
   let y = 110 + prevH + 50;
   g.fillStyle = '#1C1C1A'; g.font = '20px "ABC Areal", Arial, sans-serif';
@@ -4624,7 +4632,8 @@ function downloadEmbChart() {
     g.fillStyle = b.color; g.fillRect(90, y - 24, 60, 30);
     g.strokeStyle = '#ccc'; g.strokeRect(90, y - 24, 60, 30);
     g.fillStyle = '#1C1C1A';
-    g.fillText(`${b.color.toUpperCase()}   ${b.kind === 'weave' ? 'darn fill' : 'stitch line'}   ${counts[i].toLocaleString()} stitches`, 170, y);
+    const nd = needles.get(b.color.toUpperCase());
+    g.fillText(`${nd <= EMB.NEEDLES ? 'needle ' + nd : 'rethread (colour ' + nd + ')'}   ${b.color.toUpperCase()}   ${b.kind === 'weave' ? 'darn fill' : 'stitch line'}   ${counts[i].toLocaleString()} stitches`, 170, y);
   });
   cv.toBlob(blob => { _embDownload(blob, 'pixelkari-thread-chart.png'); sfxSuccess(); }, 'image/png');
 }
